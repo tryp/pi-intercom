@@ -2922,7 +2922,7 @@ test("busy interactive sessions steer top-level asks without aborting", { concur
   }
 });
 
-test("idle interactive sessions wake through a user prompt instead of triggerTurn", { concurrency: false }, async () => {
+test("idle interactive sessions wake with exactly one triggerTurn message on legacy Pi", { concurrency: false }, async () => {
 	const { default: piIntercomExtension } = await import("./index.ts");
 	const { planner, cleanup } = await setupClients();
 	const harness = createExtensionHarness("idle-trigger-worker", {
@@ -2938,15 +2938,15 @@ test("idle interactive sessions wake through a user prompt instead of triggerTur
 		assert.equal((await planner.send(worker.id, { messageId: "idle-trigger", text: "Handle this now" })).delivered, true);
 		await new Promise((resolve) => setTimeout(resolve, 20));
 
-		assert.equal(harness.sentMessages.length, 1);
-		assert.equal(harness.sentMessages[0]?.options, undefined, "triggerTurn would bypass before_agent_start");
-		assert.deepEqual(harness.userMessages, ["New intercom message above."]);
+		assert.equal(harness.sentMessages.length + harness.userMessages.length, 1, "exactly one model-visible message per delivery");
+		assert.deepEqual(harness.sentMessages[0]?.options, { triggerTurn: true });
+		assert.deepEqual(harness.userMessages, []);
 
 		await harness.emitLifecycle("agent_start");
 		await harness.emitLifecycle("agent_end");
 		assert.equal((await planner.send(worker.id, { messageId: "idle-trigger-2", text: "And this" })).delivered, true);
 		await waitForCondition(() => harness.sentMessages.length === 2, "second injected message");
-		assert.equal(harness.userMessages.length, 2, "a started run re-arms the wake");
+		assert.equal(harness.sentMessages.length + harness.userMessages.length, 2, "each delivery injects one message");
 	} finally {
 		await harness.emitLifecycle("session_shutdown");
 		await cleanup();
@@ -2991,7 +2991,9 @@ test("a noWake send reaches an idle session without starting a turn", { concurre
     assert.deepEqual(harness.userMessages, []);
 
     assert.equal((await planner.send(worker.id, { text: "Handle this now" })).delivered, true);
-    await waitForCondition(() => harness.userMessages.length === 1, "a normal message still wakes");
+    await waitForCondition(() => harness.sentMessages.length === 2, "a normal message still wakes");
+    assert.deepEqual(harness.sentMessages[1]?.options, { triggerTurn: true });
+    assert.deepEqual(harness.userMessages, []);
 
     const intercomTool = harness.tools.find((tool) => tool.name === "intercom")!;
     for (const noWake of [true, false]) {
@@ -3029,7 +3031,8 @@ test("an idle wake sent by another extension covers intercom messages, and inter
     assert.equal(reservations.get(sessionManager)?.sentAt, undefined, "a started run releases the shared wake");
     assert.equal((await planner.send(worker.id, { messageId: "shared-wake-2", text: "Second" })).delivered, true);
     await waitForCondition(() => harness.sentMessages.length === 2, "second injected message");
-    assert.deepEqual(harness.userMessages, ["New intercom message above."]);
+    assert.deepEqual(harness.sentMessages[1]?.options, { triggerTurn: true });
+    assert.deepEqual(harness.userMessages, []);
     assert.notEqual(reservations.get(sessionManager)?.sentAt, undefined, "other extensions see intercom's wake");
   } finally {
     await harness.emitLifecycle("session_shutdown");
@@ -3163,8 +3166,8 @@ for (const outcome of ["success", "failure", "abort", "cancel"]) {
       assert.equal(harness.sentMessages.length, 2);
       assert.match(harness.sentMessages[0]?.message.content ?? "", /First held/);
       assert.match(harness.sentMessages[1]?.message.content ?? "", /Second held/);
-      assert.deepEqual(harness.sentMessages.map(({ options }) => options), [undefined, undefined]);
-      assert.deepEqual(harness.userMessages, ["New intercom message above."], "one wake covers both messages");
+      assert.deepEqual(harness.sentMessages.map(({ options }) => options), [{ triggerTurn: true }, undefined]);
+      assert.deepEqual(harness.userMessages, [], "one trigger covers both messages");
       await waitForCondition(() => receipts.get(`${outcome}-1`)?.includes("injected") === true, "first injected receipt");
       await waitForCondition(() => receipts.get(`${outcome}-2`)?.includes("injected") === true, "second injected receipt");
       assert.deepEqual(receipts.get(`${outcome}-1`), ["receiver_received", "acknowledged", "queued", "injected"]);
@@ -3324,7 +3327,8 @@ test("human-first releases the next held peer only after the woken run starts", 
       await waitForCondition(() => harness.sentMessages.length === 1, "peer A injected");
       await new Promise((resolve) => setTimeout(resolve, 350));
       assert.equal(harness.sentMessages.length, 1, "peer B must wait for a later turn");
-      assert.deepEqual(harness.userMessages, ["New intercom message above."]);
+      assert.deepEqual(harness.sentMessages[0]?.options, { triggerTurn: true });
+      assert.deepEqual(harness.userMessages, []);
 
       await harness.emitLifecycle("agent_start");
       await waitForCondition(() => harness.sentMessages.length === 2, "peer B injected");
@@ -5235,22 +5239,22 @@ test("subagent relay events wake an idle orchestrator and steer a busy one", { c
 
     harness.pi.events.emit("subagent:result-intercom", { to: "relay-orchestrator", requestId: "idle-result", message: "subagent result\n\nStatus: completed" });
     await waitForCondition(() => harness.sentMessages.length === 1, "idle relay message");
-    assert.equal(harness.sentMessages[0]?.options, undefined);
-    assert.deepEqual(harness.userMessages, ["New intercom message above."]);
+    assert.deepEqual(harness.sentMessages[0]?.options, { triggerTurn: true });
+    assert.deepEqual(harness.userMessages, []);
 
     await harness.emitLifecycle("agent_start");
     idle = false;
     harness.pi.events.emit("subagent:control-intercom", { to: "relay-orchestrator", message: "subagent needs attention" });
     await waitForCondition(() => harness.sentMessages.length === 2, "busy relay message");
     assert.equal(harness.sentMessages[1]?.options, undefined, "Pi steers untriggered messages while streaming");
-    assert.equal(harness.userMessages.length, 1, "a busy session must not get a wake prompt");
+    assert.equal(harness.userMessages.length, 0, "a busy session must not get a wake prompt");
   } finally {
     await harness.emitLifecycle("session_shutdown");
     await cleanup();
   }
 });
 
-test("a wake prompt that never starts a run stops blocking later wakes after its window", { concurrency: false }, async (t) => {
+test("an idle triggerTurn that never starts a run stops blocking later wakes after its window", { concurrency: false }, async (t) => {
   const { default: piIntercomExtension } = await import("./index.ts");
   const { cleanup } = await setupClients();
   const realNow = Date.now.bind(Date);
@@ -5267,12 +5271,13 @@ test("a wake prompt that never starts a run stops blocking later wakes after its
     await waitForCondition(() => harness.sentMessages.length === 1, "first relay message");
     relay("second");
     await waitForCondition(() => harness.sentMessages.length === 2, "second relay message");
-    assert.equal(harness.userMessages.length, 1, "a recent wake may still be starting");
+    assert.equal(harness.sentMessages.filter(({ options }) => options?.triggerTurn).length, 1, "a recent wake may still be starting");
+    assert.deepEqual(harness.userMessages, []);
 
     offset += 10_001;
     relay("third");
     await waitForCondition(() => harness.sentMessages.length === 3, "third relay message");
-    assert.equal(harness.userMessages.length, 2, "an expired wake must not block the next one");
+    assert.equal(harness.sentMessages.filter(({ options }) => options?.triggerTurn).length, 2, "an expired wake must not block the next one");
   } finally {
     await harness.emitLifecycle("session_shutdown");
     await cleanup();

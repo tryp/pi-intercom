@@ -1385,6 +1385,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     const trigger = delivery === "trigger" && shouldTriggerInboundMessage(entry, forceTrigger);
     const triggerContext = trigger ? getLiveContext(runtimeContext, generation) : undefined;
     const startTurn = wakeWithTriggerTurn && triggerContext?.isIdle() === true;
+    const legacyIdleTurn = !wakeWithTriggerTurn && triggerContext?.isIdle() === true && !isIdleWakePending(triggerContext.sessionManager);
+    if (legacyIdleTurn) reserveIdleWake(triggerContext!.sessionManager);
     pi.sendMessage(
       {
         customType: "intercom_message",
@@ -1392,14 +1394,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
         display: true,
         details: deliveredEntry,
       },
-      startTurn ? { triggerTurn: true } : trigger ? undefined : { deliverAs: "steer" }
+      startTurn || legacyIdleTurn ? { triggerTurn: true } : trigger ? undefined : { deliverAs: "steer" }
     );
-    // Pi before 1.2.0 skips before_agent_start for sendMessage({ triggerTurn: true }) turns (pi#5581),
-    // so wake an idle session there with a user prompt that runs the normal prompt lifecycle.
-    if (!wakeWithTriggerTurn && triggerContext?.isIdle() && !isIdleWakePending(triggerContext.sessionManager)) {
-      reserveIdleWake(triggerContext.sessionManager);
-      pi.sendUserMessage("New intercom message above.", { deliverAs: "steer" });
-    }
     emitMessageReceipt(injectedMessage.id, "injected");
   }
   function sendIncomingBrokerMessage(entry: InboundMessageEntry, delivery: "trigger" | "steer", generation = runtimeGeneration): void {
